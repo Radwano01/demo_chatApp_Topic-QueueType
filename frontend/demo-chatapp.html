@@ -1,0 +1,572 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="UTF-8" />
+  <title>ChatApp Test Client</title>
+  <script src="https://cdn.jsdelivr.net/npm/sockjs-client@1/dist/sockjs.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/stompjs@2.3.3/lib/stomp.min.js"></script>
+  <style>
+    body {
+      font-family: Arial;
+      display: grid;
+      grid-template-columns: 300px 1fr;
+      gap: 20px;
+      padding: 20px;
+      background: #f4f4f4;
+    }
+
+    #sidebar,
+    #main {
+      background: white;
+      border: 1px solid #ccc;
+      padding: 12px;
+      border-radius: 8px;
+    }
+
+    h3 {
+      margin: 8px 0 10px;
+      border-bottom: 1px solid #eee;
+      padding-bottom: 6px;
+    }
+
+    ul {
+      list-style: none;
+      padding: 0;
+      margin: 0;
+    }
+
+    li {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      margin: 6px 0;
+      padding: 6px;
+      border: 1px solid #ddd;
+      border-radius: 6px;
+      background: #fafafa;
+    }
+
+    button {
+      padding: 4px 8px;
+      border-radius: 6px;
+      border: 1px solid #ccc;
+      background: #fff;
+      cursor: pointer;
+    }
+
+    input,
+    select {
+      padding: 6px;
+      width: 100%;
+      margin: 4px 0 8px;
+    }
+
+    #messages,
+    #groupMessages {
+      max-height: 320px;
+      overflow-y: auto;
+      margin-top: 10px;
+      border: 1px solid #eee;
+      padding: 10px;
+      background: #fdfdfd;
+      border-radius: 6px;
+    }
+
+    .msg {
+      border-bottom: 1px solid #eee;
+      padding: 4px 0;
+    }
+
+    .col {
+      margin-bottom: 16px;
+    }
+
+    .row {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+    }
+
+    small.mono {
+      font-family: monospace;
+      color: #666;
+    }
+
+    .pill {
+      font-size: 12px;
+      padding: 2px 6px;
+      border-radius: 999px;
+      border: 1px solid #ddd;
+      background: #fff;
+    }
+
+    .section {
+      margin-top: 16px;
+      padding-top: 8px;
+      border-top: 1px dashed #eee;
+    }
+  </style>
+</head>
+
+<body>
+
+  <div id="sidebar">
+    <h3>Register & Connect</h3>
+    <div class="col">
+      <label>Username</label>
+      <input id="nickName" placeholder="e.g. alice" />
+      <label>Full Name</label>
+      <input id="fullName" placeholder="e.g. Alice Liddell" />
+      <div class="row">
+        <button onclick="register()">Register</button>
+        <button onclick="connect()">Connect</button>
+      </div>
+      <button onclick="disconnect()">Disconnect</button>
+      <div><small class="mono" id="connState">Disconnected</small></div>
+    </div>
+
+    <div class="section">
+      <h3>Users</h3>
+      <ul id="users"></ul>
+    </div>
+
+    <div class="section">
+      <h3>Group Management</h3>
+      <label>Group Name</label>
+      <input id="groupName" placeholder="My Group" />
+
+      <div class="row">
+        <button onclick="createGroup()">Create Group</button>
+        <button onclick="updateGroupName()">Change Group Name</button>
+      </div>
+    </div>
+
+    <div class="section">
+      <h3>Manage Group Users (acts on currently opened group)</h3>
+      <small class="mono">Open a group first from "My Groups". Then use these controls.</small>
+      <label>User ID (for add / change role)</label>
+      <input id="userIdManage" placeholder="target user id" />
+      <label>Your (Creator) ID (for delete/change role)</label>
+      <input id="creatorIdManage" placeholder="your id if creator" />
+      <label>Role (for change role)</label>
+      <select id="roleManage">
+        <option value="">-- select role --</option>
+        <option value="ADMIN">ADMIN</option>
+        <option value="MEMBER">MEMBER</option>
+      </select>
+      <div class="row">
+        <button onclick="addUserToGroup()">Add User</button>
+        <button onclick="deleteGroup()">Delete Group</button>
+      </div>
+      <button onclick="changeUserRole()">Change Role</button>
+    </div>
+
+    <div class="section">
+      <h3>My Groups</h3>
+      <ul id="groups"></ul>
+      <button onclick="fetchMyGroups()">Reload My Groups</button>
+    </div>
+  </div>
+
+  <div id="main">
+    <h3 id="chatTitle">Chat Window</h3>
+
+    <div class="col">
+      <strong>Private Chat</strong>
+      <div id="messages"></div>
+      <div class="row">
+        <input id="chatInput" placeholder="Type private message..." />
+        <button onclick="sendPrivateMessage()">Send</button>
+      </div>
+    </div>
+
+    <div class="col section">
+      <strong>Group Chat</strong>
+      <div><small class="mono">Current Group: <span id="currentGroupLabel">None</span></small></div>
+      <div id="groupMessages"></div>
+      <div class="row">
+        <input id="groupChatInput" placeholder="Type group message..." />
+        <button onclick="sendGroupMessage()">Send to Group</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    // ---- State ----
+    let stompClient = null;
+    let currentUser = null;       // { nickName, fullName }
+    let currentRecipient = null;  // userId string
+    let currentGroupId = null;    // groupId string
+    let currentGroupName = null;  // friendly name for UI
+    const REST_BASE = "http://localhost:8080";
+
+    // ---- Register / Connect / Disconnect ----
+    async function register() {
+      const nickName = val("nickName");
+      const fullName = val("fullName");
+      if (!nickName || !fullName) return alert("Enter both username and full name!");
+
+      try {
+        const res = await fetch(`${REST_BASE}/api/v1/users/register`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ nickName, fullName })
+        });
+        if (!res.ok) throw new Error(await res.text());
+        alert("Registered successfully!");
+      } catch (err) {
+        console.error("Registration error:", err);
+        alert("Registration failed. Check console.");
+      }
+    }
+
+    async function connect() {
+      const nickName = val("nickName");
+      const fullName = val("fullName");
+      if (!nickName || !fullName) return alert("Enter both username and full name!");
+
+      currentUser = { nickName, fullName };
+
+      // 1) Mark ONLINE (REST)
+      try {
+        await fetch(`${REST_BASE}/api/v1/users/users/${encodeURIComponent(nickName)}/status/ONLINE`, { method: "PUT" });
+      } catch (err) {
+        console.error("Status update error:", err);
+      }
+
+      // 2) WebSocket
+      const socket = new SockJS(`${REST_BASE}/ws`);
+      stompClient = Stomp.over(socket);
+
+      stompClient.connect({}, () => {
+        setConnState(true);
+        console.log("Connected as", nickName);
+
+        // Private: receive personal messages on /user/queue/messages
+        stompClient.subscribe("/user/queue/messages", (msg) => {
+          try {
+            const notif = JSON.parse(msg.body); // ChatNotification from server
+            addPrivateMessage(`[${notif.senderId} -> me]: ${notif.content}`);
+          } catch (e) {
+            console.warn("Bad private message:", msg.body);
+          }
+        });
+
+        // Users topic (if your backend publishes user list updates here)
+        stompClient.subscribe("/user/topic", (msg) => {
+          try {
+            const maybeList = JSON.parse(msg.body);
+            if (Array.isArray(maybeList)) {
+              updateUserList(maybeList);
+            }
+          } catch (e) {
+            console.warn("Bad /user/topic payload:", msg.body);
+          }
+        });
+
+        // Announce connect to backend (your controller uses @MessageMapping("/app/add.User"))
+        stompClient.send("/app/add.User", {}, JSON.stringify(currentUser));
+
+        // Initial data fetch
+        fetchUsers();
+        fetchMyGroups();
+      }, (errFrame) => {
+        setConnState(false);
+        console.error("STOMP error:", errFrame);
+      });
+    }
+
+    async function disconnect() {
+      if (!currentUser) return;
+
+      try {
+        await fetch(`${REST_BASE}/api/v1/users/users/${encodeURIComponent(currentUser.nickName)}/status/OFFLINE`, { method: "PUT" });
+      } catch (err) {
+        console.error("Status update error:", err);
+      }
+
+      if (stompClient) {
+        stompClient.send("/app/user.disconnect", {}, JSON.stringify({ nickName: currentUser.nickName }));
+        stompClient.disconnect(() => setConnState(false));
+        stompClient = null;
+      }
+
+      // Clear UI
+      byId("users").innerHTML = "";
+      byId("groups").innerHTML = "";
+      byId("messages").innerHTML = "";
+      byId("groupMessages").innerHTML = "";
+      byId("chatTitle").textContent = "Chat Window";
+      byId("currentGroupLabel").textContent = "None";
+      currentRecipient = null;
+      currentGroupId = null;
+      currentGroupName = null;
+    }
+
+    // ---- Users (REST list, choose recipient) ----
+    function fetchUsers() {
+      fetch(`${REST_BASE}/users`)
+        .then(r => r.json())
+        .then(users => updateUserList(users))
+        .catch(e => console.error("Fetch users error", e));
+    }
+
+    function updateUserList(users) {
+      const list = byId("users");
+      list.innerHTML = "";
+      users.forEach(u => {
+        if (currentUser && u.nickName === currentUser.nickName) return;
+        const li = document.createElement("li");
+
+        const info = document.createElement("div");
+        info.style.flex = "1";
+        info.innerHTML = `<strong>${escapeHtml(u.fullName)}</strong><br><small class="mono">${escapeHtml(u.nickName)}</small> <span class="pill">${escapeHtml(u.status)}</span>`;
+
+        const chatBtn = document.createElement("button");
+        chatBtn.textContent = "Chat";
+        chatBtn.onclick = () => selectRecipient(u);
+
+        li.appendChild(info);
+        li.appendChild(chatBtn);
+        list.appendChild(li);
+      });
+    }
+
+    function selectRecipient(user) {
+      currentRecipient = user.nickName;
+      byId("chatTitle").textContent = `Chat with ${user.fullName}`;
+      byId("messages").innerHTML = "";
+      loadPrivateHistory(currentUser.nickName, currentRecipient);
+    }
+
+    function loadPrivateHistory(senderId, recipientId) {
+      fetch(`${REST_BASE}/messages/${encodeURIComponent(senderId)}/${encodeURIComponent(recipientId)}`)
+        .then(r => r.json())
+        .then(list => {
+          byId("messages").innerHTML = "";
+          list.forEach(m => {
+            const mine = m.senderId === currentUser.nickName;
+            addPrivateMessage(`${mine ? "[Me" : "[" + m.senderId} -> ${mine ? m.recipientId : "Me"}]: ${m.content}`);
+          });
+        })
+        .catch(e => console.error("Fetch private history error", e));
+    }
+
+    function sendPrivateMessage() {
+      const msg = val("chatInput");
+      if (!msg) return;
+      if (!stompClient) return alert("Connect first!");
+      if (!currentRecipient) return alert("Select a user first!");
+
+      const chatMessage = {
+        senderId: currentUser.nickName,
+        recipientId: currentRecipient,
+        content: msg
+      };
+
+      stompClient.send("/app/chat", {}, JSON.stringify(chatMessage));
+      addPrivateMessage(`[Me -> ${currentRecipient}]: ${msg}`);
+      byId("chatInput").value = "";
+    }
+
+    function addPrivateMessage(text) {
+      const div = document.createElement("div");
+      div.className = "msg";
+      div.textContent = text;
+      byId("messages").appendChild(div);
+      div.scrollIntoView({ behavior: "smooth", block: "end" });
+    }
+
+    // ---- Groups (REST + WS) ----
+    function fetchMyGroups() {
+      if (!currentUser) return;
+      fetch(`${REST_BASE}/users/${encodeURIComponent(currentUser.nickName)}/groups`)
+        .then(r => r.json())
+        .then(groups => renderGroups(groups))
+        .catch(e => console.error("Fetch groups error", e));
+    }
+
+    function renderGroups(groups) {
+      const list = byId("groups");
+      list.innerHTML = "";
+      groups.forEach(g => {
+        const li = document.createElement("li");
+
+        // roles = Map<String, Roles> (key: userId, value: role)
+        const roles = g.roles || {};
+        const members = Object.keys(roles).map(uid => `${uid} (${roles[uid]})`).join(", ");
+
+        const info = document.createElement("div");
+        info.style.flex = "1";
+        info.innerHTML = `<strong>${escapeHtml(g.name)}</strong><br>
+                          <small class="mono">${escapeHtml(g.id)}</small><br>
+                          <small>Members: ${escapeHtml(members || "—")}</small>`;
+
+        const openBtn = document.createElement("button");
+        openBtn.textContent = "Open";
+        openBtn.onclick = () => selectGroup(g);
+
+        li.appendChild(info);
+        li.appendChild(openBtn);
+        list.appendChild(li);
+      });
+    }
+
+    function selectGroup(group) {
+      currentGroupId = group.id;
+      currentGroupName = group.name;
+      byId("currentGroupLabel").textContent = group.name;
+      byId("groupMessages").innerHTML = "";
+
+      // Populate group name into editor for quick edits
+      byId("groupName").value = group.name || "";
+
+      // Subscribe to group topic (/topic/group/{groupId})
+      ensureGroupSubscription(group.id);
+
+      // Load group history via GET /group/{groupId}
+      fetch(`${REST_BASE}/group/${encodeURIComponent(group.id)}`)
+        .then(r => r.json())
+        .then(list => {
+          byId("groupMessages").innerHTML = "";
+          list.forEach(m => {
+            const mine = m.senderId === currentUser.nickName;
+            addGroupMessage(`${mine ? "[Me" : "[" + m.senderId} @ ${group.name}]: ${m.content}`);
+          });
+        })
+        .catch(e => console.error("Fetch group history error", e));
+    }
+
+    // Keep track of current group subscription to avoid duplicates
+    let activeGroupSub = null;
+    function ensureGroupSubscription(groupId) {
+      if (!stompClient) return;
+      if (activeGroupSub) {
+        activeGroupSub.unsubscribe();
+        activeGroupSub = null;
+      }
+
+      activeGroupSub = stompClient.subscribe(`/topic/group/${groupId}`, (msg) => {
+        try {
+          const received = JSON.parse(msg.body); // ChatNotification style payload
+          if (received.senderId === currentUser.nickName) {
+            // Show "Me" instead of the username
+            addGroupMessage(`[Me @ ${byId("currentGroupLabel").textContent}]: ${received.content}`);
+          } else {
+            addGroupMessage(`[${received.senderId} @ ${byId("currentGroupLabel").textContent}]: ${received.content}`);
+          }
+        } catch (e) {
+          console.warn("Bad group message:", msg.body);
+        }
+      });
+    }
+
+
+    function sendGroupMessage() {
+      const content = groupMessageInput.value.trim();
+      if (content && selectedGroup) {
+        const message = {
+          from: currentFullName,
+          content: content,
+          groupId: selectedGroup.id
+        };
+
+        // ✅ Send message to server
+        stompClient.send(`/app/chat/group/${selectedGroup.id}`, {}, JSON.stringify(message));
+
+        // ❌ Remove this line (causes duplication)
+        // displayMessage(`Me @ ${selectedGroup.name}`, content, groupMessages);
+
+        groupMessageInput.value = "";
+      }
+    }
+
+    function addGroupMessage(text) {
+      const div = document.createElement("div");
+      div.className = "msg";
+      div.textContent = text;
+      byId("groupMessages").appendChild(div);
+      div.scrollIntoView({ behavior: "smooth", block: "end" });
+    }
+
+    // ---- Create/Edit group (WS) ----
+    function createGroup() {
+      if (!stompClient) return alert("Connect first!");
+      const groupName = val("groupName");
+      if (!groupName) return alert("Enter a group name.");
+
+      const payload = { groupName, creatorId: currentUser.nickName };
+      stompClient.send("/app/group", {}, JSON.stringify(payload));
+
+      setTimeout(fetchMyGroups, 400);
+    }
+
+    // Update the currently selected group's name
+    function updateGroupName() {
+      if (!stompClient) return alert("Connect first!");
+      if (!currentGroupId) return alert("Open a group first!");
+      const newName = val("groupName");
+      if (!newName) return alert("Enter a new group name.");
+
+      const payload = { groupId: currentGroupId, groupName: newName, creatorId: currentUser.nickName };
+      stompClient.send("/app/group", {}, JSON.stringify(payload));
+
+      setTimeout(fetchMyGroups, 400);
+    }
+
+    // ---- Group user management (WS) ----
+    function addUserToGroup() {
+      if (!stompClient) return alert("Connect first!");
+      if (!currentGroupId) return alert("Open a group first!");
+      const userId = val("userIdManage");
+      if (!userId) return alert("Provide userId.");
+      const dto = { groupId: currentGroupId, userId };
+      stompClient.send("/app/groupUser", {}, JSON.stringify(dto));
+      setTimeout(fetchMyGroups, 400);
+    }
+
+    function deleteGroup() {
+      if (!stompClient) return alert("Connect first!");
+      if (!currentGroupId) return alert("Open a group first!");
+      const creatorId = val("creatorIdManage") || (currentUser && currentUser.nickName);
+      if (!creatorId) return alert("Provide creatorId.");
+      const dto = { groupId: currentGroupId, creatorId };
+      stompClient.send("/app/groupUser", {}, JSON.stringify(dto));
+      setTimeout(() => {
+        // If we deleted a group we were viewing, clear it
+        currentGroupId = null;
+        currentGroupName = null;
+        byId("currentGroupLabel").textContent = "None";
+        byId("groupMessages").innerHTML = "";
+        if (activeGroupSub) { try { activeGroupSub.unsubscribe(); } catch (e) { } activeGroupSub = null; }
+        fetchMyGroups();
+      }, 400);
+    }
+
+    function changeUserRole() {
+      if (!stompClient) return alert("Connect first!");
+      if (!currentGroupId) return alert("Open a group first!");
+      const creatorId = val("creatorIdManage") || (currentUser && currentUser.nickName);
+      const userId = val("userIdManage");
+      const role = val("roleManage");
+      if (!creatorId || !userId || !role) return alert("Provide creatorId, userId and role.");
+      const dto = { groupId: currentGroupId, creatorId, userId, role };
+      stompClient.send("/app/groupUser", {}, JSON.stringify(dto));
+      setTimeout(fetchMyGroups, 400);
+    }
+
+    // ---- Helpers ----
+    function byId(id) { return document.getElementById(id); }
+    function val(id) { return (byId(id).value || "").trim(); }
+    function setConnState(connected) {
+      byId("connState").textContent = connected ? `Connected as ${currentUser.nickName}` : "Disconnected";
+    }
+    function escapeHtml(s) {
+      return (s ?? "").toString().replace(/[&<>\"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    }
+  </script>
+</body>
+
+</html>
